@@ -182,6 +182,20 @@ $fake->assertSentCount(1);
 `$fake->withStatements()` makes blocks carry a statement, and the fake answers the
 statement, appeal and transparency endpoints.
 
+Every verdict the fake gives is filed, so a review queue can be tested end to end:
+`records()` lists the open ones, and `record()`, `resolve()` and `feedback()` work on them
+as on the API. An id it never gave answers `NotFound`, and an unknown action or judgement
+an `InvalidRequest`.
+
+```php
+$fake = ToxicFilter::fake()->shouldReview('harassment');
+
+$held = ToxicFilter::text($body)->check();
+
+ToxicFilter::records()['records'];                      // [$held]
+ToxicFilter::resolve($held->id(), 'approved', 'Lucía'); // ->reviewState() === 'approved'
+```
+
 The fake replaces only the network: the SDK's client and verdicts are the real ones. Like the API, it refuses more than ten locales with an `InvalidRequest`.
 
 ## Configuration

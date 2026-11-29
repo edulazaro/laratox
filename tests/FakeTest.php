@@ -5,6 +5,7 @@ namespace EduLazaro\Laratox\Tests;
 use EduLazaro\Laratox\Facades\ToxicFilter;
 use Illuminate\Support\Facades\Http;
 use ToxicFilter\Client;
+use ToxicFilter\Exception\InvalidRequest;
 use ToxicFilter\Exception\NotFound;
 
 class FakeTest extends TestCase
@@ -112,7 +113,68 @@ class FakeTest extends TestCase
 
         $this->expectException(NotFound::class);
 
-        ToxicFilter::records();
+        ToxicFilter::keys();
+    }
+
+    /**
+     * @return void
+     */
+    public function test_a_held_verdict_can_be_listed_resolved_and_judged(): void
+    {
+        $fake = ToxicFilter::fake()->shouldReview('harassment', 'Aimed at the author.', 0.84);
+
+        $held = ToxicFilter::text('You clearly never cooked this.')->reference('comment_7')->check();
+        $fake->shouldAllow();
+        ToxicFilter::text('Lovely recipe.')->check();
+
+        $queue = ToxicFilter::records();
+        $this->assertCount(1, $queue['records']);
+        $this->assertSame($held->id(), $queue['records'][0]->id());
+        $this->assertSame('comment_7', $queue['records'][0]->reference());
+
+        $resolved = ToxicFilter::resolve($held->id(), 'approved', 'Lucía', 'Harsh, but about the recipe.');
+        $this->assertSame('approved', $resolved->reviewState());
+        $this->assertSame('Lucía', $resolved->resolvedBy());
+
+        $this->assertSame([], ToxicFilter::records()['records']);
+        $this->assertCount(2, ToxicFilter::records(['state' => 'any'])['records']);
+        $this->assertCount(1, ToxicFilter::records(['state' => 'resolved'])['records']);
+
+        $judged = ToxicFilter::feedback($held->id(), 'false_positive', 'Rude to the dish, not to anyone.');
+        $this->assertSame('false_positive', $judged->feedback()['verdict']);
+        $this->assertSame('approved', ToxicFilter::record($held->id())->reviewState());
+        $fake->assertSent(fn (array $request) => $request['path'] === '/api/v1/records/' . $held->id() . '/resolve' && $request['body']['moderator'] === 'Lucía');
+    }
+
+    /**
+     * @return void
+     */
+    public function test_a_verdict_it_never_gave_is_a_404_like_on_the_api(): void
+    {
+        ToxicFilter::fake();
+
+        $this->expectException(NotFound::class);
+
+        ToxicFilter::resolve('mod_never_given', 'approved');
+    }
+
+    /**
+     * @return void
+     */
+    public function test_an_unknown_action_or_judgement_is_refused_like_the_api_does(): void
+    {
+        ToxicFilter::fake()->shouldReview();
+        $verdict = ToxicFilter::text('Held.')->check();
+
+        try {
+            ToxicFilter::resolve($verdict->id(), 'published');
+            $this->fail('An unknown action was accepted.');
+        } catch (InvalidRequest) {
+        }
+
+        $this->expectException(InvalidRequest::class);
+
+        ToxicFilter::feedback($verdict->id(), 'wrong');
     }
 
     /**

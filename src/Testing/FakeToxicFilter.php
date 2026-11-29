@@ -13,6 +13,9 @@ use ToxicFilter\Transport;
  *   $fake->shouldReview('toxicity', when: fn ($request) => ...);
  *   $fake->assertSentCount(1);
  *   $fake->withStatements();                      // blocks carry a statement of reasons
+ *
+ * Every verdict it answers is filed, so `records()`, `record()`, `resolve()` and `feedback()`
+ * work on them as they do on the API: a held comment can be listed, resolved and judged.
  */
 class FakeToxicFilter implements Transport
 {
@@ -21,6 +24,19 @@ class FakeToxicFilter implements Transport
 
     /** The most locales the API accepts on one call. */
     private const MAX_LOCALES = 10;
+
+    /** What a person may do with a held verdict. */
+    private const RESOLUTIONS = ['approved', 'rejected'];
+
+    /** What a customer may say about a verdict. */
+    private const JUDGEMENTS = ['correct', 'false_positive', 'false_negative'];
+
+    /**
+     * The verdicts answered so far, by id, oldest first, with what has been done about them.
+     *
+     * @var array<string, array{result: array<string, mixed>, kind: string, created_at: string, review: array<string, mixed>, feedback: array<string, mixed>|null}>
+     */
+    private array $records = [];
 
     /** @var list<array{decision: string, category: string, reason: string, score: float, when: callable|null}> */
     private array $answers = [];
@@ -210,6 +226,10 @@ class FakeToxicFilter implements Transport
             $endpoint === 'ping' => [200, ['ok' => true, 'version' => 'v1', 'mode' => 'test', 'time' => date(DATE_ATOM)]],
             $endpoint === 'usage' => [200, ['credits' => $this->credits() + ['allowance' => 2000]]],
             $endpoint === 'statements/transparency' => [200, ['statements' => [], 'next' => null]],
+            $endpoint === 'records' => [200, $this->records((array) $request['query'])],
+            (bool) preg_match('#^records/([^/]+)$#', $endpoint, $m) => $this->filed($m[1], fn () => [200, $this->review($m[1])]),
+            (bool) preg_match('#^records/([^/]+)/resolve$#', $endpoint, $m) => $this->filed($m[1], fn () => $this->resolve($m[1], (array) $request['body'])),
+            (bool) preg_match('#^records/([^/]+)/feedback$#', $endpoint, $m) => $this->filed($m[1], fn () => $this->judge($m[1], (array) $request['body'])),
             (bool) preg_match('#^records/([^/]+)/statement$#', $endpoint, $m) => $this->statements
                 ? [200, ['id' => $m[1], 'statement' => $this->statement($m[1])]]
                 : [409, ['error' => ['code' => 'no_restriction', 'message' => 'This verdict restricts nothing, so it has no statement of reasons.']]],
@@ -284,7 +304,135 @@ class FakeToxicFilter implements Transport
             $verdict['statement'] = $this->statement($verdict['id']);
         }
 
-        return $this->raw === null ? $verdict : array_replace($verdict, $this->raw);
+        $verdict = $this->raw === null ? $verdict : array_replace($verdict, $this->raw);
+
+        $this->records[(string) $verdict['id']] = [
+            'result' => $verdict,
+            'kind' => is_string($fields['kind'] ?? null) ? $fields['kind'] : substr($request['path'], strlen('/api/v1/')),
+            'created_at' => date(DATE_ATOM),
+            'review' => ['state' => $verdict['decision'] === 'review' ? 'open' : null, 'resolved_at' => null, 'resolved_by' => null, 'note' => null],
+            'feedback' => null,
+        ];
+
+        return $verdict;
+    }
+
+    /**
+     * The filed verdicts, newest first, filtered like the API: by default only the open ones.
+     *
+     * @param array<string, mixed> $query
+     * @return array{records: list<array<string, mixed>>, next_before: null}
+     */
+    private function records(array $query): array
+    {
+        $state = (string) ($query['state'] ?? 'open');
+
+        $rows = array_filter(array_reverse($this->records), function (array $row) use ($state, $query): bool {
+            $review = $row['review']['state'];
+
+            return match ($state) {
+                'any' => true,
+                'resolved' => in_array($review, self::RESOLUTIONS, true),
+                default => $review === $state,
+            }
+                && (! isset($query['decision']) || $row['result']['decision'] === $query['decision'])
+                && (! isset($query['reference']) || $row['result']['reference'] === $query['reference'])
+                && (! isset($query['kind']) || $row['kind'] === $query['kind']);
+        });
+
+        $limit = max(1, min(200, (int) ($query['limit'] ?? 50)));
+
+        return [
+            'records' => array_values(array_map(fn (array $row) => $row['result'], array_slice($rows, 0, $limit))),
+            'next_before' => null,
+        ];
+    }
+
+    /**
+     * Answer about a filed verdict, or the API's 404 when there is none with that id.
+     *
+     * @param string $id
+     * @param callable(): array{0: int, 1: array<string, mixed>} $answer
+     * @return array{0: int, 1: array<string, mixed>}
+     */
+    private function filed(string $id, callable $answer): array
+    {
+        if (! isset($this->records[$id])) {
+            return [404, ['error' => ['code' => 'record_not_found', 'message' => 'No verdict with that id on this account.']]];
+        }
+
+        return $answer();
+    }
+
+    /**
+     * A filed verdict as the review endpoints return it.
+     *
+     * @param string $id
+     * @return array<string, mixed>
+     */
+    private function review(string $id): array
+    {
+        $row = $this->records[$id];
+
+        return $row['result'] + [
+            'kind' => $row['kind'],
+            'created_at' => $row['created_at'],
+            'review' => $row['review'],
+            'feedback' => $row['feedback'],
+        ];
+    }
+
+    /**
+     * A person approves or rejects a verdict.
+     *
+     * @param string $id
+     * @param array<string, mixed> $body
+     * @return array{0: int, 1: array<string, mixed>}
+     */
+    private function resolve(string $id, array $body): array
+    {
+        if (! in_array($body['action'] ?? null, self::RESOLUTIONS, true)) {
+            return [422, $this->refused('action', 'The selected action is invalid.')];
+        }
+
+        $this->records[$id]['review'] = [
+            'state' => $body['action'],
+            'resolved_at' => date(DATE_ATOM),
+            'resolved_by' => $body['moderator'] ?? null,
+            'note' => $body['note'] ?? null,
+        ];
+
+        return [200, $this->review($id)];
+    }
+
+    /**
+     * The customer says whether a verdict was right. A second answer replaces the first.
+     *
+     * @param string $id
+     * @param array<string, mixed> $body
+     * @return array{0: int, 1: array<string, mixed>}
+     */
+    private function judge(string $id, array $body): array
+    {
+        if (! in_array($body['verdict'] ?? null, self::JUDGEMENTS, true)) {
+            return [422, $this->refused('verdict', 'The selected verdict is invalid.')];
+        }
+
+        $this->records[$id]['feedback'] = ['verdict' => $body['verdict'], 'note' => $body['note'] ?? null, 'at' => date(DATE_ATOM)];
+
+        return [200, $this->review($id)];
+    }
+
+    /**
+     * A 422 in the API's shape.
+     *
+     * @param string $field
+     * @param string $message
+     * @return array<string, mixed>
+     */
+    private function refused(string $field, string $message): array
+    {
+        return ['message' => $message, 'errors' => [$field => [$message]]];
     }
 
     /**
