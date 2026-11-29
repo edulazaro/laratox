@@ -175,9 +175,17 @@ $fake->shouldBlock('spam', 'Contains a referral link');       // block everythin
 $fake->shouldReview('toxicity', when: fn ($request) =>        // or only some requests
     str_contains($request['body']['content'] ?? '', 'idiot'));
 
+$fake->shouldFail();                                          // the API is down: a 503
+$fake->shouldFail(429);                                       // or 402, 401, and 0 for no connection
+
 $fake->assertSent(fn ($request) => $request['path'] === '/api/v1/text');
 $fake->assertSentCount(1);
 ```
+
+`shouldFail()` answers with the API's own error body, so each status turns into the same
+exception a real outage would (`ServerError`, `RateLimited`, `QuotaExhausted`,
+`AuthenticationError`), and the rule's `on_error` can be tested without `Http::fake()`. The
+fake's client does not retry, so the exception arrives at once.
 
 `$fake->withStatements()` makes blocks carry a statement, and the fake answers the
 statement, appeal and transparency endpoints.

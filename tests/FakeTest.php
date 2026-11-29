@@ -5,8 +5,11 @@ namespace EduLazaro\Laratox\Tests;
 use EduLazaro\Laratox\Facades\ToxicFilter;
 use Illuminate\Support\Facades\Http;
 use ToxicFilter\Client;
+use ToxicFilter\Exception\ApiError;
+use ToxicFilter\Exception\AuthenticationError;
 use ToxicFilter\Exception\InvalidRequest;
 use ToxicFilter\Exception\NotFound;
+use ToxicFilter\Exception\ServerError;
 
 class FakeTest extends TestCase
 {
@@ -114,6 +117,53 @@ class FakeTest extends TestCase
         $this->expectException(NotFound::class);
 
         ToxicFilter::keys();
+    }
+
+    /**
+     * @return void
+     */
+    public function test_it_fails_like_the_api_when_it_cannot_answer(): void
+    {
+        $failures = [
+            503 => fn (ApiError $e) => $this->assertInstanceOf(ServerError::class, $e),
+            429 => fn (ApiError $e) => $this->assertSame(1, $e->retryAfter()),
+            402 => fn (ApiError $e) => $this->assertSame([0, 1], [$e->remaining(), $e->required()]),
+            401 => fn (ApiError $e) => $this->assertInstanceOf(AuthenticationError::class, $e),
+            0 => fn (ApiError $e) => $this->assertSame([ServerError::class, 0], [$e::class, $e->status]),
+        ];
+
+        foreach ($failures as $status => $check) {
+            $fake = ToxicFilter::fake()->shouldFail($status);
+
+            try {
+                ToxicFilter::text('hola')->check();
+                $this->fail("A {$status} was answered with a verdict.");
+            } catch (ApiError $e) {
+                $this->assertSame($status, $e->status);
+                $check($e);
+            }
+
+            $fake->assertSentCount(1);
+        }
+    }
+
+    /**
+     * @return void
+     */
+    public function test_a_failure_can_apply_to_some_requests_only_and_be_cleared(): void
+    {
+        $fake = ToxicFilter::fake()->shouldFail(503, fn (array $request) => $request['path'] === '/api/v1/url');
+
+        $this->assertTrue(ToxicFilter::text('hola')->check()->allowed());
+
+        try {
+            ToxicFilter::url('https://example.com')->check();
+            $this->fail('The url check was answered.');
+        } catch (ServerError) {
+        }
+
+        $fake->shouldAllow();
+        $this->assertTrue(ToxicFilter::url('https://example.com')->check()->allowed());
     }
 
     /**

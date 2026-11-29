@@ -168,6 +168,22 @@ class ModeratedRuleTest extends TestCase
     }
 
     /**
+     * The fake's outage reaches the rule like a real one.
+     *
+     * @return void
+     */
+    public function test_the_fake_can_take_the_api_down_for_the_rule(): void
+    {
+        config(['laratox.rule.on_error' => 'refuse']);
+        ToxicFilter::fake()->shouldFail();
+
+        $validator = $this->validate('hola', Moderated::text());
+
+        $this->assertTrue($validator->fails());
+        $this->assertStringContainsString('could not be checked', $validator->errors()->first('comment'));
+    }
+
+    /**
      * A 2xx or 3xx with no decision in it is not an answer. Read as one it would be an
      * `allow`, and a proxy page or a redirect would publish whatever was sent.
      *

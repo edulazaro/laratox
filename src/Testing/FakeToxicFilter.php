@@ -3,6 +3,7 @@
 namespace EduLazaro\Laratox\Testing;
 
 use PHPUnit\Framework\Assert;
+use ToxicFilter\Exception\ServerError;
 use ToxicFilter\Transport;
 
 /**
@@ -13,6 +14,7 @@ use ToxicFilter\Transport;
  *   $fake->shouldReview('toxicity', when: fn ($request) => ...);
  *   $fake->assertSentCount(1);
  *   $fake->withStatements();                      // blocks carry a statement of reasons
+ *   $fake->shouldFail();                          // the API is down: a 503
  *
  * Every verdict it answers is filed, so `records()`, `record()`, `resolve()` and `feedback()`
  * work on them as they do on the API: a held comment can be listed, resolved and judged.
@@ -49,6 +51,9 @@ class FakeToxicFilter implements Transport
 
     private int $count = 0;
 
+    /** @var list<array{status: int, when: callable|null}> */
+    private array $failures = [];
+
     private bool $statements = false;
 
     /**
@@ -71,6 +76,7 @@ class FakeToxicFilter implements Transport
     public function shouldAllow(): static
     {
         $this->answers = [];
+        $this->failures = [];
         $this->raw = null;
 
         return $this;
@@ -102,6 +108,23 @@ class FakeToxicFilter implements Transport
     public function shouldBlock(string $category = 'toxicity', string $reason = 'Refused by the fake.', float $score = 0.95, ?callable $when = null): static
     {
         return $this->answer('block', $category, $reason, $score, $when);
+    }
+
+    /**
+     * Fail as the API does when it cannot give a verdict, for every request or only those
+     * `$when` accepts: 503 by default (down), 429 (rate limited), 402 (out of credits), 401
+     * (wrong key), or 0 for a connection that never opened. The fake's client does not
+     * retry, so the exception arrives at once.
+     *
+     * @param int $status
+     * @param (callable(array<string, mixed>): bool)|null $when
+     * @return static
+     */
+    public function shouldFail(int $status = 503, ?callable $when = null): static
+    {
+        $this->failures[] = compact('status', 'when');
+
+        return $this;
     }
 
     /**
@@ -184,6 +207,14 @@ class FakeToxicFilter implements Transport
         ];
 
         $this->sent[] = $request;
+
+        if (($failure = $this->failure($request)) !== null) {
+            if ($failure === 0) {
+                throw new ServerError('Could not reach ToxicFilter: the fake refused the connection.', 0);
+            }
+
+            return ['status' => $failure, 'body' => (string) json_encode($this->failing($failure))];
+        }
 
         [$status, $answer] = $this->respond($request);
 
@@ -500,6 +531,45 @@ class FakeToxicFilter implements Transport
             'results' => $results,
             'credits' => $this->credits(),
         ];
+    }
+
+    /**
+     * The status of the latest failure that applies to this request, or null to answer it.
+     *
+     * @param array<string, mixed> $request
+     * @return int|null
+     */
+    private function failure(array $request): ?int
+    {
+        foreach (array_reverse($this->failures) as $failure) {
+            if ($failure['when'] === null || ($failure['when'])($request)) {
+                return $failure['status'];
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The body the API sends with each failure, so the SDK builds the same exception.
+     *
+     * @param int $status
+     * @return array<string, mixed>
+     */
+    private function failing(int $status): array
+    {
+        return match ($status) {
+            401 => ['error' => ['code' => 'invalid_api_key', 'message' => 'The API key is not valid.']],
+            402 => [
+                'error' => ['code' => 'quota_exhausted', 'message' => 'Not enough credits for this call.'],
+                'credits' => ['remaining' => 0, 'required' => 1, 'renews_at' => null],
+            ],
+            429 => [
+                'error' => ['code' => 'rate_limited', 'message' => 'Too many requests. This is a rate limit, not a quota: retry in 1 seconds.'],
+                'retry_after' => 1,
+            ],
+            default => ['message' => 'Service Unavailable'],
+        };
     }
 
     /**
